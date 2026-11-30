@@ -1,0 +1,41 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "hiback",
+	"main": "src/entry.py",
+	"compatibility_date": "2026-11-28",
+	"compatibility_flags": [
+		"python_workers",
+		"disable_python_external_sdk"
+	],
+	"observability": {
+		"enabled": true
+	},
+	"vars": {
+		// 正式环境允许调用后端的前端来源，逗号分隔
+		"ALLOWED_ORIGINS": "https://hi.idle-lab.workers.dev"
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "hiback-db",
+			"database_id": "0e50fd21-9094-450b-8e6c-e2d1260ba7f9",
+			"migrations_dir": "migrations"
+		}
+	],
+	"env": {
+		"test": {
+			"vars": {
+				"ALLOWED_ORIGINS": "http://localhost:5173"
+			},
+			"d1_databases": [
+				{
+					"binding": "DB",
+					"database_name": "hiback-test-db",
+					"database_id": "b6fbee74-9403-4b1e-85d2-7f1a97968685",
+					"migrations_dir": "migrations",
+					"remote": true
+				}
+			]
+		}
+	}
+}

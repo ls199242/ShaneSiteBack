@@ -1,0 +1,20 @@
+{
+  "name": "hiback",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:test": "wrangler dev --env test",
+    "dev:test:remote": "wrangler dev --env test --remote",
+    "deploy": "wrangler deploy",
+    "deploy:test": "wrangler deploy --env test",
+    "logs": "wrangler tail",
+    "db:local": "wrangler d1 migrations apply hiback-db --local",
+    "db:remote": "wrangler d1 migrations apply hiback-db --remote",
+    "db:test:remote": "wrangler d1 migrations apply hiback-test-db --env test --remote",
+    "db:export": "wrangler d1 export hiback-db --remote --output backup.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
