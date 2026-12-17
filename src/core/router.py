@@ -5,14 +5,27 @@ from urllib.parse import parse_qs
 from .http import HttpError
 
 
+async def _finished():
+    """已完成的占位协程：交接后台任务后让 await 立即返回。"""
+
+
 class Ctx:
     """传给每个处理函数的上下文。"""
 
-    def __init__(self, request, env, params, query):
+    def __init__(self, request, env, params, query, exec_ctx=None):
         self.request = request
         self.env = env
         self.params = params  # 路径参数，如 /api/posts/{slug}
         self.query = query    # 查询参数，如 ?page=2 → {"page": "2"}
+        self.exec_ctx = exec_ctx  # Worker 执行上下文，用于响应后继续执行后台任务
+
+    def wait_until(self, coro):
+        """把协程交给运行时在响应返回后继续执行；无执行上下文时就地等待，保证任务至少执行一次。"""
+        wait = getattr(self.exec_ctx, "waitUntil", None) or getattr(self.exec_ctx, "wait_until", None)
+        if wait is None:
+            return coro
+        wait(coro)
+        return _finished()
 
     def header(self, name):
         return self.request.headers.get(name)
