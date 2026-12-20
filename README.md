@@ -187,7 +187,7 @@ Cloudflare 构建环境需安装项目依赖。数据库迁移仍由维护者在
 
 ## 本地验证与运行限制
 
-`npm run test:rag` 使用标准库 unittest 运行分块、真实 SQLite 仓储事务、服务故障、上游适配器和路由契约测试，不初始化 Worker、不连接远端数据库、模型或索引。替身将写入受理与向量可见性分开，所有凭据样本运行时随机生成。真实 Cloudflare 运行时、最终一致性和模型质量仍需在 test 环境单独验收。
+`npm run test:rag` 使用标准库 unittest 运行分块、真实 SQLite 仓储事务、服务故障、上游适配器和路由契约测试，不初始化 Worker、不连接远端数据库、模型或索引。替身将写入受理与向量可见性分开，所有凭据样本运行时随机生成。真实 Cloudflare 运行时、最终一致性和模型质量仍需在 test 环境单独验收。`npm run test:agent` 运行 Agent 模块的循环、工具与路由契约测试，同样全部离线；`npm run test` 依次运行两者。
 
 当前 macOS 13.3 无法启动要求 macOS 13.5+ 的 workerd，但 CLI 配置检查和打包 dry-run 已能执行。推荐在本地运行前端、将后端部署到 test。支持 workerd 的机器可以使用 `npm run dev:test`，但 test 的 DB 有 `remote:true`，会连接远端测试数据，不是离线沙箱。
 
@@ -202,6 +202,11 @@ Cloudflare 构建环境需安装项目依赖。数据库迁移仍由维护者在
 | GET | /api/messages | 最新 50 条留言 |
 | POST | /api/messages | `{name, content}` 提交留言 |
 | DELETE | /api/messages/{id} | 管理员删除，需 `Authorization: Bearer <ADMIN_TOKEN>` |
+| GET | /api/agent/agents | 公开 Agent 摘要列表 |
+| POST | /api/agent/{slug}/chat | `{question, session_id?}` 发起运行，立即返回 `{run_id}` |
+| GET | /api/agent/{slug}/runs/{run_id}/events | SSE 订阅运行进度 |
+| GET | /api/agent/{slug}/sessions | 按调用方 IP 哈希列会话摘要 |
+| GET | /api/agent/{slug}/sessions/{session_id} | 会话详情（turns + running 运行摘要） |
 
 ## 目录
 ```
@@ -339,6 +344,49 @@ embedding 结束、向量写入前执行 CAS 再检查；所有异步回调只�
 
 本地 SQLite 无法证明 D1 的 JS/Pyodide 桥接、真实 Worker 运行时、Vectorize 最终一致性及模型质量。本次删除流程使用单条条件 SQL，不依赖通用 `core.db.batch`。打包 dry-run、Python 编译和离线测试不能替代真实环境验收；未执行远端数据库操作或部署时，不将本地检查描述为云端验收通过。
 
+## Agent
+
+Agent 复用 core 与 `rag.providers` 的绑定调用，实现位于 `src/modules/agent/`，由 `entry.py` 注册。核心是通用执行循环 `loop.py`：模型（Workers AI，GLM 原生 function calling，流式）→ 工具 → 再模型，直到给出最终回答。新增 Agent 只需在 `agents.py` 加一条 `AgentSpec`（提示词 + 工具名单），需要新能力时在 `tools.py`/`mocks.py` 加工具函数，不改循环、路由和配置。
+
+**请求与响应分离（Durable Object 单通道）**：`POST …/chat` 只做校验/限流/会话建行，同步把题面 start 事件写入该运行的 Durable Object 后立即返回 `{run_id, session_id}`；循环在 `ctx.wait_until` 后台任务执行，每个 delta/step 事件经 RPC 追加进 `AgentRunDO`（`run_do.py`，每运行一个实例，实例名 `user_hash:run_id` —— 不同用户算出不同名字，天然隔离）。订阅端 `GET …/runs/{run_id}/events` 转发 DO 的 SSE：先回放 DO SQLite 日志（实例被逐出后复活也能回放），再实时跟随到终态；600s 无事件报错关流。终态事件落 D1 之后才发布，订阅端拿到 done/error 即已持久化。发送后刷新/断开不影响后台执行，重新订阅即可找回进度；DO 事件日志终态 24 小时后由 alarm 清空（业务数据只以 D1 为准）。
+
+SSE 事件（`data: {json}\n\n`，前端忽略未知 type）：`{"type":"delta","text"}` 模型文本增量（含中间轮思考）；`{"type":"step","tool","args","result","thought"}` 工具完成（result 已截断）；`{"type":"done","answer","steps"}` 最终负载；`{"type":"error","message"}` 运行失败。POST 之前的错误（限流 429、参数 400、slug/run 404）仍是 JSON 错误信封。
+
+限制：单次问答最多 `AGENT_MAX_STEPS` 轮模型调用（末轮强制 `tool_choice="none"` 直接作答）、总时长预算 `AGENT_TIME_BUDGET`（超时 504）、喂回模型的单条工具结果截断 `AGENT_TOOL_RESULT_CHARS`、连续两次无效输出报 502、工具不存在或执行异常转为错误文本回喂模型。
+
+**会话记忆（D1，迁移 0004）**：`agent_sessions` 表（主键 `{slug, user_hash, session_id}`，`title`/`running_run_id` 锚点/`updated_at`，首题入题作标题）；每轮对话独立成行写 `agent_turns`（`run_id` 主键，永不覆盖，`steps` 存 JSON，仓储层裁剪仅保留最近 50 轮）。D1 强一致：服务端直读最近 10 轮拼 LLM 上下文，客户端无需携带历史；新会话/新轮次发出后列表与详情即时可见，前端不再需要 KV 补偿。用户身份 = `CF-Connecting-IP` 加 `IP_SALT` 的 SHA-256（与限流同款，只存 hash）。已知取舍：换 IP 即新用户；不做删除/改名接口；前端「取消」只断订阅，后台 run 继续跑完并落库。
+
+当前工具：`query_order` / `query_ticketing_logs` / `query_reservation` 为内存 mock 数据（001 复刻首页"出票失败排查"演示场景、002 为正常对照；接入真实供应商系统时只替换 `mocks.py`），`search_knowledge` 复用 RAG 公开检索并格式化前 3 条。当前 Agent：`sup-agent`（SupAgent，国际机票业务咨询与订单出票排查）。
+
+### 接口
+
+| 方法 | 完整路径 | 请求与响应 |
+|---|---|---|
+| POST | `/api/agent/{slug}/chat` | `{question, session_id?}` → 立即 `{run_id, session_id}`；上下文由服务端从 D1 直读 |
+| GET | `/api/agent/{slug}/runs/{run_id}/events` | SSE 流：转发运行 DO 的事件日志（回放+实时跟随，含 `start` 事件，前端忽略未知 type），终态 done/error 后关闭；未知运行 404 |
+| GET | `/api/agent/{slug}/sessions` | `{sessions:[{session_id,title,updated_at,running}]}`，按调用方 IP 哈希过滤，不扣配额 |
+| GET | `/api/agent/{slug}/sessions/{session_id}` | `{session_id,title,updated_at,turns:[{question,answer,steps,at}],running}`；running 为进行中运行摘要 `{run_id,question,steps}`，供刷新恢复；不存在 404 |
+| GET | `/api/agent/agents` | `{agents:[{slug,name,description,tools}]}`，公开 Agent 摘要 |
+
+问题 1–1,000 字符；会话 ID / 运行 ID 格式 `^[A-Za-z0-9_-]{8,64}$`（前端生成 UUID）。所有错误均返回 `{error: string}`。
+
+### 配置
+
+| 变量 | 默认值 | 合法范围 |
+|---|---:|---|
+| `AGENT_MAX_STEPS` | 6 | 1–12 |
+| `AGENT_MAX_TOKENS` | 512 | 64–2048 |
+| `AGENT_LLM_MODEL` | `@cf/zai-org/glm-4.7-flash` | `@cf/` 前缀模型 |
+| `AGENT_TIME_BUDGET` | 60 | 10–300 秒 |
+| `AGENT_TOOL_RESULT_CHARS` | 2000 | 200–8000 |
+| `AGENT_CHAT_PER_MIN` / `AGENT_CHAT_PER_DAY` | 3 / 30 | 分钟 1–60，每日 1–1000 |
+
+无新增 Secret，模型调用复用 AI 绑定。运行事件通道是 Durable Object：`wrangler.jsonc` 声明 `durable_objects.bindings`（`AGENT_RUN` → `AgentRunDO`）与新式 `exports`（sqlite 存储），DO 类经 `entry.py` 顶层导出。会话/轮次表见 `migrations/0004_agent_sessions.sql`。
+
+### 测试覆盖
+
+`npm run test:agent` 运行 `tests/test_agent*.py`：循环的轮数上限、末轮强制作答、时间预算、空回答重试、思考段剥离、结果截断与事件顺序；`StreamParser` 两种流式 chunk 形状与按 index 累积；`EventLog` 追加/回放/跟随/断开/静默超时/复活重放、`SqlEventStorage` 往返、`AgentRunDO` 终态 alarm 与 fetch 404；service 的运行生命周期（会话建行/事件推送/turns 追加与裁剪/失败落库/订阅定位/推送降级）与校验矩阵；路由的限流先于正文、DO 转发次序、会话只读接口。全部离线执行，不连接模型、D1 或真实 runtime；DO RPC/fetch/SQLite 的真实桥接与 GLM 流式已在 test 环境实测确认。
+
 ## 后续路线
 - **博客**：posts 表 + 管理员增删改；或文章仍放前端仓库的 Markdown，后端只管评论和阅读量
-- **Agent**：`modules/agent.py` 里用 `fetch` 调大模型 API，密钥用 `wrangler secret put` 保存，对话历史存 D1
+- **Agent**：DO 事件通道 + D1 会话已上线并实测流式；下一步接入更多 Agent 与真实供应商工具

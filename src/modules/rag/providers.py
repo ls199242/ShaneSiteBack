@@ -90,18 +90,20 @@ def extract_answer(result):
 
 
 class Providers:
-    """封装有单次超时的外部调用，不负责文档状态、容量或版本持久化。"""
+    """封装有单次超时的外部调用，错误文案用 label 标注来源模块。"""
 
-    def __init__(self, env, settings, encode=to_js, decode=to_py):
-        """保存环境、配置及可注入的数据转换器，初始化不触发绑定调用。"""
+    def __init__(self, env, settings, encode=to_js, decode=to_py, label="RAG"):
+        """保存环境、配置、可注入的数据转换器及模块标签，初始化不触发绑定调用。"""
         self.env, self.settings = env, settings
         self.encode, self.decode = encode, decode
+        self.label = label
 
-    async def call(self, binding, method, *args, timeout=None):
+    async def call(self, binding, method, *args, timeout=None, decode=True):
         """调用指定绑定方法并返回解码结果；等待受 timeout 限制，缺省用 provider_timeout。
 
         绑定缺失抛 503，超时抛 504，其余上游异常打印完整异常与堆栈后抛 502，
         错误信息附带绑定、方法和异常摘要，便于排查；已有 HttpError 直接传播。
+        decode=False 保留原始 JS 返回值（如流式调用的 ReadableStream）。
         """
         wait = self.settings.provider_timeout if timeout is None else timeout
         try:
@@ -109,17 +111,17 @@ class Providers:
             if target is None:
                 raise HttpError(503, f"未配置 {binding} 绑定")
             result = await asyncio.wait_for(getattr(target, method)(*args), timeout=wait)
-            return self.decode(result)
+            return self.decode(result) if decode else result
         except HttpError:
             raise
         except asyncio.TimeoutError:
-            raise HttpError(504, "RAG 上游请求超时") from None
+            raise HttpError(504, f"{self.label} 上游请求超时") from None
         except Exception as exc:
-            print("rag provider error:", f"{binding}.{method}", brief(list(args)),
+            print(f"{self.label} provider error:", f"{binding}.{method}", brief(list(args)),
                   f"{type(exc).__name__}: {exc!r}"[:800], sep=" | ")
             print(traceback.format_exc(limit=8))
             cause = f"{binding}.{method}: {type(exc).__name__}: {str(exc)[:120]}"
-            raise HttpError(502, f"RAG 上游服务失败（{cause}）") from None
+            raise HttpError(502, f"{self.label} 上游服务失败（{cause}）") from None
 
     async def embed(self, texts):
         """按配置分批调用固定 embedding 模型，返回与输入文本同序的 1024 维向量列表。

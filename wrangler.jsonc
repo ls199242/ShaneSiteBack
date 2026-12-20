@@ -1,8 +1,12 @@
 // hiBack Python Worker 配置：顶层用于正式环境，env.test 使用单独的 D1 数据库和向量索引。
 // main 指定入口，compatibility_date/flags 选择 Python Worker 兼容行为，observability 开启运行观测。
-// 绑定用途：DB 保存业务数据、RAG 状态/容量/限流；AI 运行 embedding 和生成模型；RAG_INDEX 保存向量。
+// 绑定用途：DB 保存业务数据、RAG 状态/容量/限流，以及 Agent 会话与对话轮（强一致）；
+// AI 运行 embedding 和生成模型；RAG_INDEX 保存向量；AGENT_RUN 是 Agent 运行事件日志的
+// Durable Object 绑定（每个运行一个实例，事件经 exports 声明为 SQLite 存储）。
 // vars 是非敏感参数：ALLOWED_ORIGINS 控制允许的前端来源，RAG_MAX_CHUNKS 限制全状态切片总容量，
-// RAG_LLM_MODEL 选择生成模型，RAG_MAX_TOKENS 限制模型输出预算；其他 RAG 参数由 config.py 提供默认值。
+// RAG_LLM_MODEL 选择生成模型，RAG_MAX_TOKENS 限制模型输出预算；AGENT_MAX_STEPS 限制 Agent
+// 单次问答的模型调用轮数，AGENT_LLM_MODEL/AGENT_MAX_TOKENS 与 RAG 同名参数含义一致；
+// 其他 RAG/AGENT 参数由各模块 config.py 提供默认值。
 // ADMIN_TOKEN 与 IP_SALT 由环境秘密注入，不写入 vars；正式/test 的 vars 和绑定分别声明。
 // migrations_dir 指向数据库迁移；test 的 DB.remote=true 表示开发时可连接远端测试库。
 {
@@ -22,20 +26,32 @@
 		"ALLOWED_ORIGINS": "https://hi.idle-lab.workers.dev",
 		"RAG_MAX_CHUNKS": "2000",
 		"RAG_LLM_MODEL": "@cf/zai-org/glm-4.7-flash",
-		"RAG_MAX_TOKENS": "512"
+		"RAG_MAX_TOKENS": "512",
+		"AGENT_MAX_STEPS": "6",
+		"AGENT_LLM_MODEL": "@cf/zai-org/glm-4.7-flash",
+		"AGENT_MAX_TOKENS": "512"
 	},
 	"ai": {
 		"binding": "AI"
+	},
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "AGENT_RUN",
+				"class_name": "AgentRunDO"
+			}
+		]
+	},
+	"exports": {
+		"AgentRunDO": {
+			"type": "durable-object",
+			"storage": "sqlite"
+		}
 	},
 	"vectorize": [
 		{
 			"binding": "RAG_INDEX",
 			"index_name": "hiback-rag"
-		},
-		{
-			"binding": "VECTORIZE",
-			"index_name": "hiback-rag",
-			"remote": true
 		}
 	],
 	"d1_databases": [
@@ -54,10 +70,27 @@
 				"ALLOWED_ORIGINS": "http://localhost:5173",
 				"RAG_MAX_CHUNKS": "2000",
 				"RAG_LLM_MODEL": "@cf/zai-org/glm-4.7-flash",
-				"RAG_MAX_TOKENS": "512"
+				"RAG_MAX_TOKENS": "512",
+				"AGENT_MAX_STEPS": "6",
+				"AGENT_LLM_MODEL": "@cf/zai-org/glm-4.7-flash",
+				"AGENT_MAX_TOKENS": "512"
 			},
 			"ai": {
 				"binding": "AI"
+			},
+			"durable_objects": {
+				"bindings": [
+					{
+						"name": "AGENT_RUN",
+						"class_name": "AgentRunDO"
+					}
+				]
+			},
+			"exports": {
+				"AgentRunDO": {
+					"type": "durable-object",
+					"storage": "sqlite"
+				}
 			},
 			"vectorize": [
 				{

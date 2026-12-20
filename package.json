@@ -19,7 +19,9 @@
     "db:prod:remote": "wrangler d1 migrations apply hiback-db --config wrangler.jsonc --env '' --remote",
     "db:test:remote": "wrangler d1 migrations apply hiback-test-db --config wrangler.jsonc --env test --remote",
     "db:export": "wrangler d1 export hiback-db --remote --output backup.sql",
-    "test:rag": "python3 -m unittest discover -s tests -p 'test_rag*.py' -v"
+    "test": "npm run test:rag && npm run test:agent",
+    "test:rag": "python3 -m unittest discover -s tests -p 'test_rag*.py' -v",
+    "test:agent": "python3 -m unittest discover -s tests -p 'test_agent*.py' -v"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"

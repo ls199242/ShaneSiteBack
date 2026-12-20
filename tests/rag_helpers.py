@@ -14,10 +14,24 @@ import weakref
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-# 标准库测试只需 HttpError；Response 不执行，业务模块仍使用真实实现。
+# 标准库测试只需 HttpError；Response/DurableObject 给可构造替身，业务模块仍使用真实实现。
 if "workers" not in sys.modules:
     workers = ModuleType("workers")
-    workers.Response = object
+
+    class _StubResponse:
+        """可构造的 Response 替身：记录 body/status/headers 供断言。"""
+
+        def __init__(self, body="", status=200, headers=None):
+            self.body, self.status, self.headers = body, status, headers or {}
+
+    class _StubDurableObject:
+        """DurableObject 基类替身：直接保存 ctx/env，离线测试 DO 子类逻辑。"""
+
+        def __init__(self, ctx, env):
+            self.ctx, self.env = ctx, env
+
+    workers.Response = _StubResponse
+    workers.DurableObject = _StubDurableObject
     sys.modules["workers"] = workers
 
 from modules.rag.config import Settings

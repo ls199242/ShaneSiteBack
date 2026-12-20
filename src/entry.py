@@ -10,9 +10,10 @@ from workers import Response, WorkerEntrypoint
 
 from core.http import HttpError, cors_headers, json_response
 from core.router import Ctx, Router, parse_query
-from modules import guestbook, health, rag, stats
+from modules import agent, guestbook, health, rag, stats
+from modules.agent.run_do import AgentRunDO  # noqa: F401  Durable Object 类须经入口模块导出
 
-MODULES = [health, stats, guestbook, rag]  # 以后加：blog, agent ...
+MODULES = [health, stats, guestbook, rag, agent]  # 以后加：blog ...
 
 router = Router()
 for module in MODULES:
@@ -25,7 +26,8 @@ class Default(WorkerEntrypoint):
     async def fetch(self, request):
         """接收 HTTP 请求并返回带 CORS 头的响应，OPTIONS 直接返回空正文 204。
 
-        其他请求解析路径/查询参数并调用 handler；普通结果默认 200，二元组指定状态码。
+        其他请求解析路径/查询参数并调用 handler；handler 返回的 workers.Response
+        （流式响应）直接放行，普通结果默认 200，二元组指定状态码。
         HttpError 保留公开消息和状态；其他异常仅记录细节日志，对外返回通用 500。
         """
         cors = cors_headers(self.env, request.headers.get("Origin"))
@@ -36,6 +38,8 @@ class Default(WorkerEntrypoint):
             handler, params = router.match(request.method, url.path)
             ctx = Ctx(request, self.env, params, parse_query(url.query), getattr(self, "ctx", None))
             result = await handler(ctx)
+            if isinstance(result, Response):  # 流式响应自带头，直接返回
+                return result
             data, status = result if isinstance(result, tuple) else (result, 200)
             return json_response(data, status, cors)
         except HttpError as e:
