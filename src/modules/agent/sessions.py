@@ -4,14 +4,16 @@
 timestamp 生成 UTC ISO 时间字符串；turns_as_messages 把对话轮转为插在系统提示
 与当前问题之间的 user/assistant 消息序列。
 SessionStore 类：会话表 agent_sessions 只存标题与 running_run_id 锚点
-（ensure_session 以 ON CONFLICT 一步建会话并打锚点，clear_running 释放）；每轮
+（ensure_session 以 ON CONFLICT 一步建会话并打锚点，clear_running 仅在锚点仍
+指向自己时释放，防旧运行清掉新运行的锚点）；会话保留 SESSION_TTL_SECONDS，
+过期后列表不再返回、详情返回 404；每轮
 对话独立成行写入 agent_turns（run_id 主键，永不覆盖），save_turn 后裁剪仅保留
 最近 STORED_TURNS 轮；load_turns 按时间旧→新返回。D1 强一致，服务端直读即可
 获得完整上下文，无需客户端携带历史。
 """
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from core.db import all_rows, execute, one_row
 from core.http import HttpError
@@ -19,6 +21,7 @@ from core.http import HttpError
 MAX_MEMORY_TURNS = 10
 STORED_TURNS = 50
 TITLE_CHARS = 40
+SESSION_TTL_SECONDS = 3600
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
@@ -32,6 +35,24 @@ def valid_id(value, name="id"):
 def timestamp():
     """UTC 秒级 ISO 时间字符串。"""
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def expiry_cutoff():
+    """过期会话的 updated_at 边界（同格式 ISO 串，可与存储值直接字典序比较）。"""
+    moment = datetime.now(timezone.utc) - timedelta(seconds=SESSION_TTL_SECONDS)
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def is_expired(updated_at):
+    """会话是否已过保留期：updated_at 缺失/解析不出即视为过期。"""
+    if not isinstance(updated_at, str) or len(updated_at) < 19:
+        return True
+    try:
+        moment = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    age = (datetime.now(timezone.utc) - moment).total_seconds()
+    return age > SESSION_TTL_SECONDS
 
 
 def turns_as_messages(turns, limit=MAX_MEMORY_TURNS):
@@ -69,12 +90,12 @@ class SessionStore:
             """, slug, user_hash, session_id, title[:TITLE_CHARS],
             running_run_id, moment, moment)
 
-    async def clear_running(self, slug, user_hash, session_id):
-        """结束运行后释放 running 锚点并刷新 updated_at；会话不存在时无操作。"""
+    async def clear_running(self, slug, user_hash, session_id, run_id):
+        """仅当锚点仍指向 run_id 时释放并刷新 updated_at；锚点已被新运行接管则无操作。"""
         await execute(self.env, """
             UPDATE agent_sessions SET running_run_id = NULL, updated_at = ?
-            WHERE slug = ? AND user_hash = ? AND session_id = ?
-            """, timestamp(), slug, user_hash, session_id)
+            WHERE slug = ? AND user_hash = ? AND session_id = ? AND running_run_id = ?
+            """, timestamp(), slug, user_hash, session_id, run_id)
 
     async def session(self, slug, user_hash, session_id):
         """读取单条会话记录 dict；不存在返回 None。"""
@@ -90,12 +111,12 @@ class SessionStore:
         return (row or {}).get("running_run_id") or None
 
     async def list(self, slug, user_hash, limit=STORED_TURNS):
-        """列出用户在某 Agent 下的会话摘要，按 updated_at 新→旧排序。"""
+        """列出用户在某 Agent 下未过期的会话摘要，按 updated_at 新→旧排序。"""
         rows = await all_rows(self.env, """
             SELECT session_id, title, running_run_id, updated_at FROM agent_sessions
-            WHERE slug = ? AND user_hash = ?
+            WHERE slug = ? AND user_hash = ? AND updated_at >= ?
             ORDER BY updated_at DESC, rowid DESC LIMIT ?
-            """, slug, user_hash, limit)
+            """, slug, user_hash, expiry_cutoff(), limit)
         return [{"session_id": row["session_id"],
                  "title": row["title"] or "未命名会话",
                  "updated_at": row["updated_at"] or "",

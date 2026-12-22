@@ -18,6 +18,7 @@ import hashlib
 import time
 import traceback
 import uuid
+from datetime import datetime, timezone
 
 from core.http import HttpError
 from .agents import AGENTS
@@ -26,8 +27,11 @@ from .llm import ChatClient
 from .loop import LoopLimits, run_loop
 from .repository import Repository
 from .run_do import run_object_name
-from .sessions import SessionStore, timestamp, turns_as_messages, valid_id
+from .sessions import SessionStore, is_expired, timestamp, turns_as_messages, valid_id
 from .tools import build_tools
+
+# running 锚点指向的运行超过该秒数仍未终态，视为执行方已死，读取时顺手自愈。
+STALE_RUN_SECONDS = 600
 
 
 class RunSpec:
@@ -158,7 +162,8 @@ class AgentService:
                 await self.sessions.save_turn(run.slug, run.user_hash, run.session_id,
                                               run.run_id, run.question,
                                               result["answer"], result["steps"])
-                await self.sessions.clear_running(run.slug, run.user_hash, run.session_id)
+                await self.sessions.clear_running(run.slug, run.user_hash,
+                                                  run.session_id, run.run_id)
             except Exception as exc:
                 print("agent session save error:", f"{type(exc).__name__}: {exc!r}"[:200])
         await sink.publish({"type": "done", "answer": result["answer"],
@@ -168,7 +173,8 @@ class AgentService:
         """失败终态：清会话 running 锚点，再发布 error 事件。"""
         if run.session_id is not None and self.sessions is not None:
             try:
-                await self.sessions.clear_running(run.slug, run.user_hash, run.session_id)
+                await self.sessions.clear_running(run.slug, run.user_hash,
+                                                  run.session_id, run.run_id)
             except Exception as exc:
                 print("agent session clear error:", f"{type(exc).__name__}: {exc!r}"[:200])
         await sink.publish({"type": "error", "message": message})
@@ -193,7 +199,7 @@ class AgentService:
         return await self.sessions.list(slug, self._user_hash(ip, salt))
 
     async def get_session(self, slug, session_id, ip, salt):
-        """返回会话详情：聚合全部对话轮（旧→新）与 running 运行摘要，不存在 404。"""
+        """返回会话详情：聚合全部对话轮（旧→新）与 running 运行摘要，不存在/过期 404。"""
         if AGENTS.get(slug) is None:
             raise HttpError(404, "Agent 不存在")
         if self.sessions is None:
@@ -201,7 +207,7 @@ class AgentService:
         valid_id(session_id, "会话 ID")
         user_hash = self._user_hash(ip, salt)
         data = await self.sessions.session(slug, user_hash, session_id)
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or is_expired(data.get("updated_at")):
             raise HttpError(404, "会话不存在或已过期")
         try:
             turns = await self.sessions.load_turns(slug, user_hash, session_id)
@@ -210,10 +216,16 @@ class AgentService:
         return {"session_id": session_id, "title": data.get("title") or "",
                 "updated_at": data.get("updated_at") or "", "turns": turns,
                 "running": await self._running_view(slug, data.get("running_run_id"),
-                                                    user_hash)}
+                                                    user_hash, session_id)}
 
-    async def _running_view(self, slug, run_id, user_hash):
-        """running_run_id 锚点指向的进行中运行摘要；锚点缺失或 DO 不可达返回 None。"""
+    async def _running_view(self, slug, run_id, user_hash, session_id):
+        """running_run_id 锚点指向的进行中运行摘要；发现僵尸锚点时顺手自愈。
+
+        自愈规则：DO 无状态（空日志）或已终态，说明运行早已结束而锚点未清，直接
+        释放锚点；状态仍是 running 但超过 STALE_RUN_SECONDS 无终态，视为执行方
+        已被平台回收（waitUntil 30s 上限/请求被取消），向事件日志补一条 error
+        终态让跟随端立即收尾，并释放锚点。DO 瞬时不可达则不动锚点。
+        """
         if not isinstance(run_id, str) or not run_id or self.run_ns is None:
             return None
         try:
@@ -222,10 +234,39 @@ class AgentService:
         except Exception as exc:
             print("agent run state error:", f"{type(exc).__name__}: {exc!r}"[:200])
             return None
-        if state and state.get("status") == "running":
-            return {"run_id": run_id, "question": state.get("question") or "",
-                    "steps": state.get("steps") or []}
-        return None
+        if not state or state.get("status") != "running":
+            await self._release_anchor(slug, user_hash, session_id, run_id)
+            return None
+        if self._run_stale(state.get("created_at")):
+            await self._release_anchor(slug, user_hash, session_id, run_id)
+            try:
+                await stub.append({"type": "error", "message": "运行超时中断，请重新提问"})
+            except Exception as exc:
+                print("agent run heal error:", f"{type(exc).__name__}: {exc!r}"[:200])
+            return None
+        return {"run_id": run_id, "question": state.get("question") or "",
+                "steps": state.get("steps") or []}
+
+    def _run_stale(self, created_at):
+        """运行创建时刻距今是否超过 STALE_RUN_SECONDS；时间缺失时不判死。"""
+        if not isinstance(created_at, str) or len(created_at) < 19:
+            return False
+        try:
+            moment = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return self.now() - moment.timestamp() > STALE_RUN_SECONDS
+
+    async def _release_anchor(self, slug, user_hash, session_id, run_id):
+        """僵尸锚点自愈：仅当锚点仍指向该运行时清掉，失败只记日志。"""
+        if self.sessions is None:
+            return
+        try:
+            await self.sessions.clear_running(slug, user_hash, session_id, run_id)
+        except Exception as exc:
+            print("agent session heal error:", f"{type(exc).__name__}: {exc!r}"[:200])
 
 
 def build_service(env):

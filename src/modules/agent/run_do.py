@@ -23,7 +23,9 @@ from ..rag.providers import to_py
 from .stream import SseWriter
 
 FIRST_EVENT_WAIT = 5.0
-QUIET_TIMEOUT = 600.0
+# 单次运行的时间预算上限是 300s（实际默认 60s），超过该静默窗仍未收到终态即可
+# 判定执行方已失联（如请求被平台回收），不必让订阅端悬挂十分钟。
+QUIET_TIMEOUT = 120.0
 CLEANUP_DELAY = 86400.0
 POLL_STEP = 0.2
 
@@ -110,8 +112,9 @@ class EventLog:
     async def follow(self, writer):
         """把事件写入 SSE：先回放已积累部分，再实时跟随到 done/error。
 
-        QUIET_TIMEOUT 内无任何新事件视为执行方失联，发 error 关流；无论何种
-        路径退出都保证关闭写端，订阅端不会悬挂在永不结束的流上。
+        QUIET_TIMEOUT 内无任何新事件视为执行方失联：把 error 作为终态事件写入
+        日志（关闭日志并唤醒所有跟随者），订阅端立即收尾，日志状态也不再停留在
+        running；无论何种路径退出都保证关闭写端。
         """
         await self.replay()
         cursor = 0
@@ -128,9 +131,8 @@ class EventLog:
                 try:
                     await asyncio.wait_for(self.updated.wait(), timeout=QUIET_TIMEOUT)
                 except asyncio.TimeoutError:
-                    await writer.send({"type": "error",
+                    await self.append({"type": "error",
                                        "message": "运行状态读取超时，请稍后刷新会话查看结果"})
-                    return
         finally:
             await writer.close()
 
@@ -204,6 +206,7 @@ class AgentRunDO(DurableObject):
         """GET /events?origin=… 返回 SSE 流；空日志短暂等待，仍空返回 404。
 
         跟随任务在后台写流；打开的响应流本身保持 DO 存活，无需 waitUntil。
+        跟随结束若日志已达终态（含静默超时写入的 error），顺手调度清理 alarm。
         """
         params = parse_qs(urlparse(str(request.url)).query)
         origin = (params.get("origin") or [""])[0]
@@ -211,8 +214,18 @@ class AgentRunDO(DurableObject):
         if not await log.wait_first_event():
             return _json_response(404, "运行不存在或已过期", self.env, origin)
         writer = SseWriter()
-        asyncio.create_task(log.follow(writer))
+        asyncio.create_task(self._follow_and_cleanup(log, writer))
         return writer.response(cors_headers(self.env, origin))
+
+    async def _follow_and_cleanup(self, log, writer):
+        """跟随到终态后调度清理 alarm；异常只记日志，不影响已写出的流。"""
+        try:
+            await log.follow(writer)
+            if log.closed and not getattr(self, "_alarm_set", False):
+                self._alarm_set = True
+                await self._schedule_cleanup()
+        except Exception as exc:
+            print("agent run follow error:", f"{type(exc).__name__}: {exc!r}"[:200])
 
     async def alarm(self):
         """终态 24 小时后清空事件日志，避免 DO 存储无限累积；业务数据已在 D1。"""

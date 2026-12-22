@@ -145,7 +145,7 @@ class EventLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(writer.closed)
 
     async def test_follow_reports_error_after_quiet_timeout(self):
-        """QUIET_TIMEOUT 内无新事件视为执行方失联，发 error 关流。"""
+        """QUIET_TIMEOUT 内无新事件视为执行方失联：error 写入日志置终态并发给订阅端。"""
         log = await seed_log(EventLog(InMemoryEventStorage()))
         writer = RecordingWriter()
         with patch("modules.agent.run_do.QUIET_TIMEOUT", 0.05):
@@ -153,6 +153,9 @@ class EventLogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writer.events[-1]["type"], "error")
         self.assertIn("超时", writer.events[-1]["message"])
         self.assertTrue(writer.closed)
+        # error 同时落入日志并关闭：状态不再停留在 running，迟到事件被忽略
+        self.assertEqual(log.status, "error")
+        self.assertTrue(log.closed)
 
     async def test_revived_log_replays_from_storage(self):
         """实例复活：新 EventLog 从同一 storage 读回全部事件与派生状态。"""
@@ -524,6 +527,49 @@ class ServiceRunTests(unittest.IsolatedAsyncioTestCase):
         detail = await service.get_session("sup-agent", self.SESSION, self.IP, self.SALT)
         self.assertIsNone(detail["running"])
         self.assertEqual(detail["session_id"], self.SESSION)
+        self.assertIsNotNone(await service.sessions.running_run_id(
+            "sup-agent", user_hash, self.SESSION))  # DO 不可达不动锚点
+
+    async def test_running_view_releases_terminal_zombie_anchor(self):
+        """执行方已死在终态前：DO 显示 done 但锚点未清，读取详情时自愈释放。"""
+        service, db, run_ns = make_service(FakeChat([[{"content": "结论"}]]))
+        run, user_hash = await service.start_run("sup-agent", "查订单", self.SESSION,
+                                                 self.IP, self.SALT)
+        stub = run_ns.by_name[run_object_name(user_hash, run.run_id)]
+        await stub.append({"type": "done", "answer": "", "steps": []})  # 模拟锚点残留
+        detail = await service.get_session("sup-agent", self.SESSION, self.IP, self.SALT)
+        self.assertIsNone(detail["running"])
+        self.assertIsNone(await service.sessions.running_run_id(
+            "sup-agent", user_hash, self.SESSION))
+
+    async def test_running_view_heals_stale_running_zombie(self):
+        """运行远超时间预算仍无终态：读取详情时补 error 终态并释放锚点。"""
+        service, db, run_ns = make_service(FakeChat([[{"content": "结论"}]]))
+        run, user_hash = await service.start_run("sup-agent", "查订单", self.SESSION,
+                                                 self.IP, self.SALT)
+        stub = run_ns.by_name[run_object_name(user_hash, run.run_id)]
+        stub.log.created_at = "2020-01-01T00:00:00Z"  # 直接把题面时刻推至远古
+        detail = await service.get_session("sup-agent", self.SESSION, self.IP, self.SALT)
+        self.assertIsNone(detail["running"])
+        self.assertIsNone(await service.sessions.running_run_id(
+            "sup-agent", user_hash, self.SESSION))
+        self.assertEqual(stub.events[-1]["type"], "error")
+        self.assertEqual(stub.log.status, "error")
+
+    async def test_get_session_404_for_expired_session(self):
+        """超过保留期的会话详情返回 404（文案与不存在一致）。"""
+        from datetime import datetime, timedelta, timezone
+        service, db, run_ns = make_service(FakeChat([[{"content": "结论"}]]))
+        run, user_hash = await service.start_run("sup-agent", "查订单", self.SESSION,
+                                                 self.IP, self.SALT)
+        await service.execute_run(run, user_hash)
+        stale = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(
+            timespec="seconds").replace("+00:00", "Z")
+        db.connection.execute(
+            "UPDATE agent_sessions SET updated_at = ? WHERE session_id = ?", (stale, self.SESSION))
+        with self.assertRaises(HttpError) as caught:
+            await service.get_session("sup-agent", self.SESSION, self.IP, self.SALT)
+        self.assertEqual(caught.exception.status, 404)
 
 
 if __name__ == "__main__":
